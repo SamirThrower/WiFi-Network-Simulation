@@ -3,17 +3,17 @@ import threading
 import random
 
 DATA_RATE = 54_000_000          # bits per second
-PACKET_SIZE = 1024             # bytes
-PACKET_INTERVAL = 0.005        # simulated seconds
+PACKET_SIZE = 1024              # bytes
+PACKET_INTERVAL = 0.005         # simulated seconds
 TRANSMISSION_TIME = PACKET_SIZE * 8 / DATA_RATE
-PROPAGATION_DELAY = 3e-6
-RTS_SIZE = 20
+PROPAGATION_DELAY = 3e-6         # simulated seconds
+RTS_SIZE = 20                   # bytes
 RTS_TIME = RTS_SIZE * 8 / DATA_RATE
 
-SLOT_TIME = 9e-6               # simulated seconds
-CW_MIN = 16                    # contention window in slots
-CW_MAX = 1024
-TIME_SCALE = 100               # 1 simulated second = 100 real seconds
+SLOT_TIME = 9e-6                # simulated seconds
+MIN_WINDOW = 16                 # slots
+MAX_WINDOW = 1024               # slots
+TIME_SCALE = 50                 # wall-clock seconds per simulated second
 
 
 class Node:
@@ -21,75 +21,67 @@ class Node:
         self.id = id
         self.network = network
         self.backoff_counter = 0
-        self.contention_window = CW_MIN
         self.packet_queue = []
         self.packets_generated = 0
-        self.packets_sent = 0
-        self.queue_condition = threading.Condition()
+        self.queue_ready = threading.Condition()
         self.generation_done = False
 
-    def create_packet(self):
-        with self.queue_condition:
+    def create_packet(self, generation_time):
+        with self.queue_ready:
             self.packets_generated += 1
             packet = {
-                "id": self.packets_generated,
-                "source": self.id,
+                "packet_id": self.packets_generated,
+                "node_id": self.id,
                 "size": PACKET_SIZE,
-                "generation_time": time.perf_counter()
+                "generation_time": generation_time
             }
             self.packet_queue.append(packet)
-            self.queue_condition.notify()
+            self.queue_ready.notify()
+
+    def send_data(self):
+        with self.queue_ready:
+            packet = self.packet_queue[0]
+
+        self.csma_ca(packet)
+
+        # csma_ca only returns after successful delivery.
+        with self.queue_ready:
+            self.packet_queue.pop(0)
+
+    def csma_ca(self, packet):
+        while True:
+            # transmit checks carrier state and registers the attempt atomically.
+            result = self.network.transmit(self, packet)
+
+            if result == "success":
+                self.backoff_counter = 0
+                return
+
+            # Either the channel was busy or a collision occurred.
+            self.backoff()
 
     def backoff(self):
         self.backoff_counter += 1
-        self.contention_window = min(self.contention_window * 2, CW_MAX)
-        slots = random.randint(1, self.contention_window)
+        window = min(MAX_WINDOW,
+                     MIN_WINDOW * 2 ** min(self.backoff_counter, 6))
+        slots = random.randint(1, window)
         time.sleep(slots * SLOT_TIME * TIME_SCALE)
 
-    def send_data(self):
-        with self.queue_condition:
-            packet = self.packet_queue[0]
+    def finish_generation(self):
+        with self.queue_ready:
+            self.generation_done = True
+            self.queue_ready.notify()
 
-        result = self.network.transmit(packet)
-
-        if result == "success":
-            with self.queue_condition:
-                self.packet_queue.pop(0)
-            self.packets_sent += 1
-            self.backoff_counter = 0
-            self.contention_window = CW_MIN
-        else:
-            # Busy channel or collision: keep the packet and retry later.
-            self.backoff()
-
-    def transmission_loop(self):
+    def run(self):
         while True:
-            with self.queue_condition:
-                self.queue_condition.wait_for(
+            with self.queue_ready:
+                self.queue_ready.wait_for(
                     lambda: self.packet_queue or self.generation_done
                 )
                 if not self.packet_queue:
                     return
 
             self.send_data()
-
-    def run(self, num_packets, start_barrier):
-        # Packet generation and transmission run independently.
-        worker = threading.Thread(target=self.transmission_loop)
-        worker.start()
-        start_barrier.wait()
-
-        next_generation = self.network.start_time
-        for i in range(num_packets):
-            time.sleep(max(0, next_generation - time.perf_counter()))
-            self.create_packet()
-            next_generation += PACKET_INTERVAL * TIME_SCALE
-
-        with self.queue_condition:
-            self.generation_done = True
-            self.queue_condition.notify_all()
-
-        worker.join()
 
 
 class AccessPoint:
@@ -114,26 +106,19 @@ class Network:
         self.channel_condition = threading.Condition(self.channel_lock)
         self.channel_visible_at = 0.0
         self.last_sensing_node = None
-        self.active_transmissions = set()
+        self.active_nodes = []
         self.collision_node_list = []
-        self.collision_count = 0
-        self.collided_attempts = 0
-        self.start_time = 0.0
+        self.collisions = 0
+        self.group_done = None
 
     def add_node(self, node):
         self.nodes.append(node)
 
-    def start(self):
-        self.start_time = time.perf_counter()
-
     def is_channel_busy(self, now):
-        # Called while holding channel_lock. The first signal takes time
-        # to propagate, so other nodes can still sense an idle channel.
+        # Called while holding channel_lock.
         return self.channel_busy and now >= self.channel_visible_at
 
-    def transmit(self, packet):
-        node_id = packet["source"]
-
+    def transmit(self, node, packet):
         with self.channel_condition:
             now = time.perf_counter()
 
@@ -143,82 +128,96 @@ class Network:
             if not self.channel_busy:
                 self.channel_busy = True
                 self.channel_visible_at = now + PROPAGATION_DELAY * TIME_SCALE
+                self.group_done = threading.Event()
             else:
-                # A second sender started inside the propagation window.
+                # Channel occupied, but not yet visible to other nodes.
                 if not self.collision_node_list:
-                    self.collision_count += 1
-                    self.collision_node_list.extend(self.active_transmissions)
-                self.collision_node_list.append(node_id)
+                    self.collisions += 1
+                    self.collision_node_list.extend(self.active_nodes)
+                self.collision_node_list.append(node)
 
-            self.active_transmissions.add(node_id)
-            self.last_sensing_node = node_id
+            self.last_sensing_node = node
+            self.active_nodes.append(node)
+            done = self.group_done
 
-        # Do NOT hold the lock during the transmission.
+        # Do not hold the channel lock during the transmission.
         time.sleep((TRANSMISSION_TIME + PROPAGATION_DELAY) * TIME_SCALE)
 
         with self.channel_condition:
-            collided = node_id in self.collision_node_list
-            self.active_transmissions.remove(node_id)
-
-            if collided:
-                self.collided_attempts += 1
-            else:
+            collided = node in self.collision_node_list
+            if not collided:
                 self.ap.receive_data(packet)
 
-            if node_id == self.last_sensing_node:
-                # The last sender alone clears the channel, even if OS
-                # scheduling causes it to finish before another sender.
-                self.channel_condition.wait_for(
-                    lambda: not self.active_transmissions
-                )
+            self.active_nodes.remove(node)
+            self.channel_condition.notify_all()
+
+            # Only the last node that sensed idle may release the channel.
+            # OS scheduling can cause nodes to finish out of order.
+            if node is self.last_sensing_node:
+                self.channel_condition.wait_for(lambda: not self.active_nodes)
                 self.channel_busy = False
                 self.last_sensing_node = None
                 self.collision_node_list.clear()
-            else:
-                self.channel_condition.notify_all()
+                done.set()
 
+        # Each node learns its result after the whole group finishes.
+        done.wait()
         return "collision" if collided else "success"
 
 
-def run_simulation(num_nodes, packets_per_node):
+def run_simulation(num_nodes, num_packets=20):
     ap = AccessPoint()
     network = Network(ap)
-    start_barrier = threading.Barrier(num_nodes, action=network.start)
-    threads = []
 
-    for i in range(num_nodes):
-        node = Node(i + 1, network)
+    nodes = [Node(id=i, network=network)
+             for i in range(1, num_nodes + 1)]
+    for node in nodes:
         network.add_node(node)
 
-    for node in network.nodes:
-        thread = threading.Thread(
-            target=node.run,
-            args=(packets_per_node, start_barrier)
-        )
-        threads.append(thread)
-
+    threads = [threading.Thread(target=node.run) for node in nodes]
     for thread in threads:
         thread.start()
 
+    # Generate one packet per node every 5 simulated milliseconds,
+    # independently of the nodes' transmission and backoff loops.
+    start_time = time.perf_counter()
+    for i in range(num_packets):
+        target = start_time + i * PACKET_INTERVAL * TIME_SCALE
+        time.sleep(max(0, target - time.perf_counter()))
+        generation_time = time.perf_counter()
+        for node in nodes:
+            node.create_packet(generation_time)
+
+    # Include the full offered-load interval, including its idle tail.
+    end_time = start_time + num_packets * PACKET_INTERVAL * TIME_SCALE
+    time.sleep(max(0, end_time - time.perf_counter()))
+    for node in nodes:
+        node.finish_generation()
     for thread in threads:
         thread.join()
 
-    elapsed = (time.perf_counter() - network.start_time) / TIME_SCALE
-    throughput = ap.received_bytes * 8 / elapsed / 1e6
-    avg_delay = sum(ap.packet_delays) / len(ap.packet_delays) if ap.packet_delays else 0
-    generated = sum(node.packets_generated for node in network.nodes)
+    duration = (time.perf_counter() - start_time) / TIME_SCALE
+    throughput = ap.received_bytes * 8 / duration
+    average_delay = (sum(ap.packet_delays) / len(ap.packet_delays)
+                     if ap.packet_delays else 0)
 
-    print(f"\n--- CSMA/CA: {num_nodes} node(s) ---")
+    generated = sum(node.packets_generated for node in nodes)
+    print(f"\nCSMA/CA with {num_nodes} node(s)")
     print(f"Packets generated: {generated}")
     print(f"Packets received: {ap.received_packets}")
-    print(f"Simulated duration: {elapsed:.6f} s")
-    print(f"Throughput: {throughput:.4f} Mbps")
-    print(f"Average packet delay: {avg_delay * 1000:.4f} ms")
-    print(f"Collisions: {network.collision_count}")
-    print(f"Collided transmission attempts: {network.collided_attempts}")
-    print("Dropped packets: 0 (unlimited retries)")
+    print(f"Simulation duration: {duration:.6f} s")
+    print(f"Throughput: {throughput / 1e6:.3f} Mbps")
+    print(f"Average packet delay: {average_delay * 1000:.3f} ms")
+    print(f"Collisions: {network.collisions}")
+
+    assert generated == ap.received_packets
+    assert ap.received_bytes == generated * PACKET_SIZE
+    assert not network.channel_busy and not network.active_nodes
+    assert not network.collision_node_list
+    assert all(not node.packet_queue for node in nodes)
 
 
 if __name__ == "__main__":
+    print("Running CSMA/CA without RTS/CTS")
     for num_nodes in (1, 5, 10):
-        run_simulation(num_nodes, packets_per_node=20)
+        run_simulation(num_nodes)

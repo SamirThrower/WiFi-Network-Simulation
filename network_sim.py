@@ -6,7 +6,7 @@ DATA_RATE = 54_000_000          # bits per second
 PACKET_SIZE = 1024              # bytes
 PACKET_INTERVAL = 0.005         # seconds
 TRANSMISSION_TIME = PACKET_SIZE * 8 / DATA_RATE
-PROPAGATION_DELAY = 3e-6        # seconds
+PROPAGATION_DELAY = 3e-6         # seconds
 RTS_SIZE = 20                   # bytes
 RTS_TIME = RTS_SIZE * 8 / DATA_RATE
 
@@ -18,44 +18,42 @@ class Node:
         self.backoff_counter = 0
         self.packet_queue = []
         self.packets_generated = 0
-        self.packets_sent = 0
 
     def create_packet(self):
         self.packets_generated += 1
 
         packet = {
-            "id": self.packets_generated,
-            "source": self.id,
+            "packet_id": self.packets_generated,
+            "node_id": self.id,
             "size": PACKET_SIZE,
             "generation_time": time.perf_counter()
         }
 
         self.packet_queue.append(packet)
 
-        print(f"Node {self.id} created packet {packet['id']}")
+        print(f"Node {self.id} generated packet {packet['packet_id']}")
 
     def send_data(self):
-        if len(self.packet_queue) == 0:
-            return
+        if len(self.packet_queue) > 0:
+            packet = self.packet_queue[0]
 
-        packet = self.packet_queue[0]
+            print(f"Node {self.id} attempting transmission")
 
-        print(f"Node {self.id} attempting to send packet {packet['id']}")
+            self.network.transmit(packet)
 
-        if self.network.transmit(packet):
             self.packet_queue.pop(0)
-            self.packets_sent += 1
 
     def run(self, num_packets):
-        next_generation = time.perf_counter()
-
         for i in range(num_packets):
-            time.sleep(max(0, next_generation - time.perf_counter()))
+            start_time = time.perf_counter()
 
             self.create_packet()
             self.send_data()
 
-            next_generation += PACKET_INTERVAL
+            elapsed_time = time.perf_counter() - start_time
+
+            if i < num_packets - 1:
+                time.sleep(max(0, PACKET_INTERVAL - elapsed_time))
 
 
 class AccessPoint:
@@ -67,8 +65,8 @@ class AccessPoint:
         self.received_packets += 1
         self.received_bytes += packet["size"]
 
-        print(f"AP received packet {packet['id']} "
-              f"from Node {packet['source']}")
+        print(f"AP received packet {packet['packet_id']} "
+              f"from Node {packet['node_id']}")
 
 
 class Network:
@@ -85,8 +83,7 @@ class Network:
         with self.channel_lock:
             self.channel_busy = True
 
-            print(f"Node {packet['source']} transmitting "
-                  f"packet {packet['id']}")
+            print(f"Node {packet['node_id']} transmitting data...")
 
             time.sleep(TRANSMISSION_TIME)
             time.sleep(PROPAGATION_DELAY)
@@ -95,26 +92,19 @@ class Network:
 
             self.channel_busy = False
 
-        return True
 
-
-def run_simulation(num_nodes, packets_per_node):
+def run_simulation(num_nodes, num_packets):
     ap = AccessPoint()
     network = Network(ap)
 
-    threads = []
+    nodes = [Node(id=i, network=network)
+             for i in range(1, num_nodes + 1)]
 
-    for i in range(num_nodes):
-        node = Node(i + 1, network)
+    for node in nodes:
         network.add_node(node)
 
-    for node in network.nodes:
-        thread = threading.Thread(
-            target=node.run,
-            args=(packets_per_node,)
-        )
-
-        threads.append(thread)
+    threads = [threading.Thread(target=node.run, args=(num_packets,))
+               for node in nodes]
 
     for thread in threads:
         thread.start()
@@ -123,12 +113,11 @@ def run_simulation(num_nodes, packets_per_node):
         thread.join()
 
     print("\nSimulation complete")
-    print(f"Number of nodes: {num_nodes}")
-    print(f"Packets generated: "
-          f"{sum(node.packets_generated for node in network.nodes)}")
-    print(f"Packets received: {ap.received_packets}")
-    print(f"Bytes received: {ap.received_bytes}")
+    print(f"Total packets generated: {sum(node.packets_generated for node in nodes)}")
+    print(f"Total packets received: {ap.received_packets}")
+    print(f"Total bytes received: {ap.received_bytes}")
 
 
 if __name__ == "__main__":
-    run_simulation(num_nodes=3, packets_per_node=5)
+    print("Running basic network simulation")
+    run_simulation(num_nodes=5, num_packets=10)
