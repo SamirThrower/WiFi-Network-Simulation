@@ -233,6 +233,7 @@ def run_simulation(num_nodes, num_packets=20, use_rts_cts=False):
     for node in nodes:
         network.add_node(node)
 
+    
     threads = [threading.Thread(target=node.run) for node in nodes]
     for thread in threads:
         thread.start()
